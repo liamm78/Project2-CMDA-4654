@@ -14,6 +14,91 @@ This is an R Markdown document. Markdown is a simple formatting syntax for autho
 
 
 ```{r}
-df = read.csv("./data/ahrfcy2024.csv")
+original = read.csv("./data/ahrfcy2024.csv")
 ```
 
+```{r}
+columns = c("hosp_24", "stgh_hosp_beds_24","stgh_rn_ft_incl_nh_24", "md_do_pcp_24_nr", # hospital supply 
+            "hosp_adm_24", "popn_24", "popn_est_ge65_24", # hospital demand
+            "rural_urban_contnm_23", "land_area_mi2_20", "popn_densty_per_squr_mi_20", # geographic factors
+            "medn_hhi_acs_24", "pers_povty_pct_24", "unemply_rate_ge16_24", # socioeconomic factors
+            "fips_st_cnty", "cnty_name", "st_name" # geographic identifiers
+            )
+df = original[columns]
+```
+
+```{r}
+library(dplyr)
+library(ggplot2)
+
+# Feature Engineering
+
+# Add hospitl beds per 1000 people
+df = df %>%
+  mutate(beds_per_1000 = stgh_hosp_beds_24 / popn_24 * 1000)
+
+
+```
+
+
+# Question 1
+
+```{r}
+# Q1: How do geographic characteristics relate to hospital bed availability
+
+# EDA
+
+# Land area vs. hospital beds per 1000 people
+
+ggplot(df, aes(x = log1p(land_area_mi2_20),
+               y = log1p(beds_per_1000))) +
+  geom_point(alpha = 0.3) +
+  theme_minimal()
+
+```
+
+
+```{r}
+# Population density vs. hospital beds per 1000 people
+
+ggplot(df, aes(x = log1p(popn_densty_per_squr_mi_20),
+               y = log1p(beds_per_1000))) +
+  geom_point(alpha = 0.3) +
+  geom_smooth(method = "loess", se = FALSE) +
+  labs(
+    title = "Population density vs. beds per 1000",
+    x = "Population density", 
+    y = "Hospital beds per 1000 people"
+  )
+  theme_minimal()
+  
+```
+
+```{r}
+# Population size 
+  
+ggplot(df, aes(x = log1p(popn_24),
+               y = log1p(beds_per_1000))) +
+  geom_point(alpha = 0.3) +
+  geom_smooth(method = "loess", se = FALSE) +
+  labs(
+    title = "Population size vs. beds per 1000",
+    x = "Population size (log)", 
+    y = "Hospital beds per 1000 people (log)"
+  )
+  theme_minimal()
+  
+```
+
+```{r}
+ggplot(df, aes(x = factor(rural_urban_contnm_23),
+               y = log1p(beds_per_1000))) +
+  geom_boxplot(fill = "steelblue", alpha = 0.6) +
+  labs(
+    title = "Hospital Bed Availability by Rurality",
+    x = "Rural-Urban Continuum Code",
+    y = "Hospital Beds per 1,000 Residents (log)"
+  ) +
+  theme_minimal()
+
+```
