@@ -8,7 +8,109 @@ output:
 
 ```{r setup, include=FALSE}
 library(flexdashboard)
+library(leaflet)
+library(tigris)
+library(sf)
+library(dplyr)
+
+
+original = read.csv("./data/ahrfcy2024.csv")
+columns = c("hosp_24", "stgh_hosp_beds_24","stgh_rn_ft_incl_nh_24", "md_do_pcp_24_nr", # hospital supply 
+            "hosp_adm_24", "popn_24", "popn_est_ge65_24", "disbld_civ_nonnstl_18_64_pct_24", # hospital demand
+            "rural_urban_contnm_23", "land_area_mi2_20", "popn_densty_per_squr_mi_20", # geographic factors
+            "medn_hhi_acs_24", "pers_povty_pct_24", "unemply_rate_ge16_24", # socioeconomic factors
+            "fips_st_cnty", "cnty_name", "st_name" # geographic identifiers
+            )
+df = original[columns]
+
+
+# Get counties
+options(tigris_use_cache = TRUE)
+
+counties = counties(cb = TRUE, year = 2024) # download county boundries and their geometry polygons
+
+df$fips_st_cnty = sprintf("%05d", as.integer(df$fips_st_cnty))
+
+county_map = counties %>%
+  left_join(df, by = c("GEOID" = "fips_st_cnty"))
+
 ```
+
+Use spatial cross validation so that each county is in the training dataset but also in the test one. 
+
+```{r}
+set.seed(123)
+
+
+assign_folds = function(data, k = 5) {
+
+state_names = unique(data$st_name)
+# Randomly shuffle states
+
+state_names = sample(state_names)
+ # randomly assign a state to one of the five folds
+state_folds = data.frame(
+  st_name = state_names,
+  fold_id = rep(1:k, length.out = length(state_names))
+)
+
+return(left_join(data, state_folds, by = "st_name"))
+}
+
+df = assign_folds(df) # fix the folds
+
+```
+
+```{r}
+spatial_split = function(data, fold) {
+  train = data[data$fold_id != fold, ]
+  test = data[data$fold_id == fold, ]
+
+  return(list(train = train, test = test))
+}
+```
+
+```{r}
+set.seed(123)
+
+# This can be a regression_cv function, same for classification_cv
+
+regression_cv = function(data, formula, model_function, k) {
+results = data.frame()
+response = all.vars(formula)[1]
+
+
+for (i in 1:k) {
+  
+# Fit our regression tree
+split = spatial_split(data, i)
+
+train = split$train
+test = split$test
+
+model = model_function(formula, train)
+
+
+fold_results = data.frame(
+      fips_st_cnty = test$fips_st_cnty,
+      fold_id = i,
+      actual = test[[response]],
+      predicted = as.numeric(predict(model, newdata = test)),
+      baseline = mean(train[[response]])
+    )
+
+results = rbind(results, fold_results)
+}
+
+results$residual = results$actual - results$predicted
+results$baseline_residual = results$actual - results$baseline
+
+return(results)
+
+}
+
+```
+
 Abstract
 ================================================================================
 
@@ -18,11 +120,309 @@ Data & Dictionary
 Exploratory data analysis
 ================================================================================
 
+Example population density cloropleth map
+
+```{r}
+pal = colorNumeric(
+  palette = "YlOrRd",
+  domain = log1p(county_map$popn_densty_per_squr_mi_20)
+)
+
+leaflet(county_map) %>%
+  addProviderTiles(provider = "CartoDB.Positron") %>%
+  setView(lng = -98, lat = 39, zoom = 4) %>%
+  addPolygons(
+    fillColor = ~pal(log1p(popn_densty_per_squr_mi_20)),
+    fillOpacity = 0.8,
+    weight = 0.3,
+    color = "white",
+    label = ~paste(
+      cnty_name, st_name,
+      "| Population density:",
+      popn_densty_per_squr_mi_20
+    ),
+    highlightOptions = highlightOptions(
+      weight = 2,
+      color = "black",
+      bringToFront = TRUE
+    )
+  ) %>%
+  addLegend(
+    pal = pal,
+    values = ~popn_densty_per_squr_mi_20,
+    title = "Population Density",
+    position = "bottomright"
+  )
+
+```
+
 Regression Q1
 ================================================================================
 
+Q1. How do geographic characteristics relate to hospital bed availability?
+
+```{r}
+library("rpart")    # Regression trees
+library("rpart.plot")
+
+
+df$beds_per_1000 = 1000 * df$stgh_hosp_beds_24 / df$popn_24
+
+df$rural_urban_contnm_23 = factor(df$rural_urban_contnm_23)
+
+
+```
+
+```{r}
+# Regression model functions
+library("randomForest")
+
+
+fit_tree = function(formula, data) {
+  rpart(formula, data = data, method = "anova")
+}
+
+fit_rf = function(formula, data) {
+  randomForest(
+    formula,
+    data = data,
+    ntree = 500,
+    mtry = 2,
+    importance = TRUE
+  )
+}
+
+fit_baseline = function(formula, data) {
+  lm(update(formula, . ~ 1), data = data)
+}
+
+```
+
+```{r}
+# Question 1
+
+q1_data = df %>%
+  filter(
+    is.finite(beds_per_1000),
+    !is.na(land_area_mi2_20),
+    !is.na(popn_densty_per_squr_mi_20),
+    !is.na(rural_urban_contnm_23)
+  )
+
+q1_formula = beds_per_1000 ~
+  land_area_mi2_20 +
+  popn_densty_per_squr_mi_20 +
+  rural_urban_contnm_23
+
+tree_results = regression_cv(q1_data, q1_formula, fit_tree, k = 5)
+
+rf_results = regression_cv(q1_data, q1_formula, fit_rf, k = 5)
+
+baseline_results = regression_cv(q1_data, q1_formula, fit_baseline, k = 5)
+
+```
+
+Performance (RMSE and MAE)
+
+```{r}
+rmse = function(x) sqrt(mean(x^2))
+mae = function(x) mean(abs(x))
+
+performance = data.frame(
+  Model = c("Baseline", "Regression Tree", "Random Forest"),
+
+  RMSE = c(
+    rmse(baseline_results$residual),
+    rmse(tree_results$residual),
+    rmse(rf_results$residual)
+  ),
+
+  MAE = c(
+    mae(baseline_results$residual),
+    mae(tree_results$residual),
+    mae(rf_results$residual)
+  )
+)
+
+performance
+```
+
+Visualize question 1 residuals (Using the Random Forest model)
+
+```{r}
+limit = 5
+
+residual_map = county_map %>%
+  left_join(rf_results, by = c("GEOID" = "fips_st_cnty")) %>%
+  st_transform(4326)
+
+residual_map$display_residual = pmax(
+  -limit, pmin(limit, residual_map$residual)
+)
+
+pal = colorNumeric(
+  palette = "RdBu",
+  domain = c(-limit, limit),
+  na.color = "#bdbdbd"
+)
+
+leaflet(residual_map) %>%
+  setView(lng = -98, lat = 39, zoom = 4) %>%
+  addPolygons(
+    fillColor = ~pal(display_residual),
+    fillOpacity = 0.8,
+    weight = 0.3,
+    color = "white",
+    label = ~paste(
+      cnty_name, st_name,
+      "| Actual:", round(actual, 2),
+      "| Predicted:", round(predicted, 2),
+      "| Residual:", round(residual, 2)
+    ),
+    highlightOptions = highlightOptions(
+      weight = 2,
+      color = "black",
+      bringToFront = TRUE
+    )
+  ) %>%
+  addLegend(
+    pal = pal,
+    values = c(-limit, limit),
+    title = "Residual (Beds per 1,000), capped at ±5",
+    position = "bottomright"
+  )
+
+```
+
+
+Results
+
+The random forest model frequently overestimates and underestimates the number of hospital beds per 1,000 residents by substantial margins in counties across the Great Plains and Mountain West, while counties along the East and West Coasts appear to be more predictable.
+
+Nethier the regression tree nor the random forest outperformed the baseline in RMSE or MAE. This suggests that geographic characteristics (land area, population density, and rural-urban classification) alone have limited predictive power for county-level hospital bed availability.
+
+
+
+
+Hospitals generally serve regional populations, not just within their own county
+
 Regression Q2
 ================================================================================
+
+Q2. Do counties with older and more disabled populations experience higher hospital utilization? 
+Predictors: popn_est_ge65_24 (Population above 65)
+Response: hosp_adm_24 (Hospital admissions per 1000 residents)
+
+Method: Multiple Linear Regression
+
+
+```{r}
+# Regression model functions
+
+fit_mlr = function(formula, data) {
+  lm(formula, data = data)
+}
+
+fit_baseline = function(formula, data) {
+  lm(update(formula, . ~ 1), data = data)
+}
+
+```
+
+# Question 2
+
+```{r}
+
+df$adm_per_1000 = 1000 * df$hosp_adm_24 / df$popn_24
+
+df$elderly_pct = 100 * df$popn_est_ge65_24 / df$popn_24
+
+q2_data = df %>%
+  filter(
+    is.finite(hosp_adm_24),
+    !is.na(popn_est_ge65_24),
+    !is.na(disbld_civ_nonnstl_18_64_pct_24),
+  )
+
+q2_formula = adm_per_1000  ~ elderly_pct + disbld_civ_nonnstl_18_64_pct_24
+
+
+mlr_results = regression_cv(q1_data, q1_formula, fit_mlr, k = 5)
+
+baseline_results = regression_cv(q1_data, q1_formula, fit_baseline, k = 5)
+
+```
+
+Performance (RMSE and MAE)
+
+```{r}
+rmse = function(x) sqrt(mean(x^2))
+mae = function(x) mean(abs(x))
+
+performance = data.frame(
+  Model = c("Baseline", "Regression Tree", "Random Forest"),
+
+  RMSE = c(
+    rmse(baseline_results$residual),
+    rmse(mlr_results$residual),
+]  ),
+
+  MAE = c(
+    mae(baseline_results$residual),
+    mae(mlr_results$residual),
+  )
+)
+
+performance
+```
+
+Visualize question 1 residuals (Using the Random Forest model)
+
+```{r}
+limit = 100
+
+residual_map = county_map %>%
+  left_join(rf_results, by = c("GEOID" = "fips_st_cnty")) %>%
+  st_transform(4326)
+
+residual_map$display_residual = pmax(
+  -limit, pmin(limit, residual_map$residual)
+)
+
+pal = colorNumeric(
+  palette = "RdBu",
+  domain = c(-limit, limit),
+  na.color = "#bdbdbd"
+)
+
+leaflet(residual_map) %>%
+  setView(lng = -98, lat = 39, zoom = 4) %>%
+  addPolygons(
+    fillColor = ~pal(display_residual),
+    fillOpacity = 0.8,
+    weight = 0.3,
+    color = "white",
+    label = ~paste(
+      cnty_name, st_name,
+      "| Actual:", round(actual, 2),
+      "| Predicted:", round(predicted, 2),
+      "| Residual:", round(residual, 2)
+    ),
+    highlightOptions = highlightOptions(
+      weight = 2,
+      color = "black",
+      bringToFront = TRUE
+    )
+  ) %>%
+  addLegend(
+    pal = pal,
+    values = c(-limit, limit),
+    title = "Residual (Hospital admissions)",
+    position = "bottomright"
+  )
+
+```
+
 
 Regression Q3
 ================================================================================
