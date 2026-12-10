@@ -430,11 +430,452 @@ Regression Q3
 Classification Q1
 ================================================================================
 
+```{r cq1-models, include=FALSE}
+library(rpart)
+library(rpart.plot)
+library(randomForest)
+library(kableExtra)
+library(ggplot2)
+
+# rural means nonmetro counties (RUCC 2023 codes 4-9); drop counties with missing values
+rural = df %>%
+  filter(as.integer(as.character(rural_urban_contnm_23)) %in% 4:9) %>%
+  transmute(fips_st_cnty, st_name,
+            hospital = factor(ifelse(hosp_24 > 0, "Hospital", "No hospital"),
+                              levels = c("No hospital", "Hospital")),
+            income_k = medn_hhi_acs_24 / 1000,
+            poverty = pers_povty_pct_24,
+            unemployment = unemply_rate_ge16_24,
+            density = popn_densty_per_squr_mi_20,
+            pop_k = popn_24 / 1000) %>%
+  na.omit()
+
+cq1_formula = hospital ~ income_k + poverty + unemployment + density + pop_k
+
+# using 1 SE rule for pruning: smallest tree within 1 SE of the minimum CV error
+prune_1se = function(tree) {
+  cp = tree$cptable
+  best = which.min(cp[, "xerror"])
+  prune(tree, cp = cp[cp[, "xerror"] <= cp[best, "xerror"] + cp[best, "xstd"], "CP"][1])
+}
+
+# fitting both models to all rural counties
+set.seed(4654)
+tree_full = rpart(cq1_formula, data = rural, method = "class",
+                  control = rpart.control(cp = 0, xval = 10))
+tree = prune_1se(tree_full)
+
+set.seed(4654)
+rf = randomForest(cq1_formula, data = rural, ntree = 500, importance = TRUE)
+
+# spatial CV function
+classification_cv = function(data, formula, model_function, k, positive = "No hospital", threshold = 0.5) {
+  results = data.frame()
+  response = all.vars(formula)[1]
+  lev = levels(data[[response]])
+  other = setdiff(lev, positive)
+
+  for (i in 1:k) {
+    split = spatial_split(data, i)
+    train = split$train
+    test = split$test
+
+    model = model_function(formula, train)
+    # glm (logistic regression) returns P(second level); lda returns a list with a posterior probability matrix;
+    # rpart and randomForest return a probability matrix
+    if (inherits(model, "glm")) {
+      prob = predict(model, newdata = test, type = "response")
+      if (positive == lev[1]) prob = 1 - prob
+    } else if (inherits(model, "lda")) {
+      prob = predict(model, newdata = test)$posterior[, positive]
+    } else {
+      prob = predict(model, newdata = test, type = "prob")[, positive]
+    }
+
+    fold_results = data.frame(
+      fips_st_cnty = test$fips_st_cnty,
+      fold_id = i,
+      actual = test[[response]],
+      predicted = factor(ifelse(prob > threshold, positive, other), levels = lev),
+      baseline = factor(names(which.max(table(train[[response]]))), levels = lev)
+    )
+    results = rbind(results, fold_results)
+  }
+  return(results)
+}
+
+# both model functions (these are passed into the CV function)
+fit_tree_class = function(formula, data) {
+  prune_1se(rpart(formula, data = data, method = "class",
+                  control = rpart.control(cp = 0, xval = 10)))
+}
+
+fit_rf_class = function(formula, data) {
+  randomForest(formula, data = data, ntree = 500)
+}
+
+# creating folds
+set.seed(4654)
+cv_data = assign_folds(rural, k = 5)
+
+# running CV
+set.seed(4654)
+tree_cv = classification_cv(cv_data, cq1_formula, fit_tree_class, k = 5)
+
+set.seed(4654)
+rf_cv = classification_cv(cv_data, cq1_formula, fit_rf_class, k = 5)
+
+# CV performance
+actual = tree_cv$actual # rows of tree_cv and rf_cv line up, so they share one 'actual'
+preds = list("No-information rule" = tree_cv$baseline,
+             "Pruned tree" = tree_cv$predicted,
+             "Random forest" = rf_cv$predicted)
+perf = data.frame(
+  Model = names(preds),
+  Accuracy = sapply(preds, function(p) mean(p == actual)),
+  Sensitivity = sapply(preds, function(p) mean(p[actual == "No hospital"] == "No hospital")),
+  Specificity = sapply(preds, function(p) mean(p[actual == "Hospital"] == "Hospital")))
+
+# adding balanced accuracy because of class imbalance
+perf$`Balanced accuracy` = (perf$Sensitivity + perf$Specificity) / 2
+```
+
+Column {data-width=400 .tabset}
+--------------------------------------------------------------------------------
+
+### Question & variables
+
+**Question:** Are economically disadvantaged rural counties more likely to lack a local hospital?
+
+**Data:** `r nrow(rural)` rural counties (2023 Rural-Urban Continuum Code 4-9, missing values removed). `r round(100 * mean(rural$hospital == "No hospital"), 1)`% of them have no hospital.
+
+**Response:** hospital presence, *Hospital* if `hosp_24 > 0` and *No hospital* otherwise.
+
+**Predictors:**
+
+- Economic disadvantage: median household income (`medn_hhi_acs_24`, $1,000s), poverty rate (`pers_povty_pct_24`, %), and unemployment rate (`unemply_rate_ge16_24`, %).
+- County size: total population (`popn_24`, 1,000s of people) and population density (`popn_densty_per_squr_mi_20`, people per sq. mi).
+
+**How the variables were chosen:** the three economic variables measure the disadvantage the question asks about. Population and density are included because a hospital needs enough people to serve, so leaving them out would mix up county size with economic effects. Hospital beds, staff, and admissions were not used, because they only exist when a hospital exists.
+
+**Method:** a classification tree and a random forest fit to the same predictors. Both are evaluated with 5-fold spatial cross-validation (whole states held out, same folds for every model) and compared with the no-information rule, which predicts the most common class (*Hospital*) for every county.
+
+### Answer
+
+**Only weakly.** Both models beat the baseline, but not by much. Cross-validated accuracy is `r round(100 * perf$Accuracy[2], 1)`% for the tree and `r round(100 * perf$Accuracy[3], 1)`% for the forest, compared with `r round(100 * perf$Accuracy[1], 1)`% for the no-information rule.
+
+On balanced accuracy, which gives counties with and without a hospital equal weight, both models clearly beat the baseline: `r round(100 * perf$"Balanced accuracy"[2], 1)`% for the tree and `r round(100 * perf$"Balanced accuracy"[3], 1)`% for the forest, compared with `r round(100 * perf$"Balanced accuracy"[1], 1)`% for the no-information rule.
+
+The strongest predictor of a rural county lacking a hospital is a **small population**. It's the first split in the tree and the most important variable in the forest. Among small counties, **higher unemployment** is the economic factor most linked to having no hospital. Income and poverty add little.
+
+Even so, the models find only `r round(100 * perf$Sensitivity[2])`-`r round(100 * perf$Sensitivity[3])`% of the counties that actually lack a hospital. Economic disadvantage is therefore not a strong predictor on its own.
+
+**Tree vs. forest:** the forest is slightly more accurate and finds more counties without a hospital. The cost is interpretability. The tree is a short set of readable rules, while the forest averages 500 trees and can only be summarized through variable importance.
+
+Column {data-width=600 .tabset}
+--------------------------------------------------------------------------------
+
+### Pruned tree
+
+```{r}
+rpart.plot(tree, extra = 104,
+           main = "Pruned classification tree: hospital presence in rural counties")
+```
+
+> Each node shows the predicted class, the proportion of counties with no hospital / a hospital, and the percent of counties in the node. Population (`pop_k`) is in thousands and income (`income_k`) in thousands of dollars.
+
+### Tree size
+
+```{r fig.width = 9, fig.height = 5.5}
+par(mar = c(5, 4, 7, 2))
+plotcp(tree_full)
+title("10-fold CV error by tree size", line = 5)
+```
+
+> The full tree was pruned with the **1-SE rule**: keep the smallest tree whose cross-validated error is within one standard error of the minimum (dotted line). That gives a tree with `r sum(tree$frame$var == "<leaf>")` leaves.
+
+### Random forest
+
+```{r fig.width = 10, fig.height = 5}
+# variable importance plots
+varImpPlot(rf, main = "Random forest variable importance")
+```
+
+> 500 trees, with **mtry = `r rf$mtry`** variables tried at each split (the default, the square root of 5 predictors). **Out-of-bag error: `r round(100 * rf$err.rate[500, "OOB"], 1)`%.**
+
+### CV performance
+
+```{r}
+# metrics table
+kbl(perf, digits = 3, row.names = FALSE,
+    caption = "5-fold spatial cross-validation (same folds for all models)") %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"), full_width = TRUE)
+
+# confusion matricies
+kbl(cbind(table(actual, tree_cv$predicted), table(actual, rf_cv$predicted)),
+    caption = "Confusion matrices (rows = actual, columns = predicted)") %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"), full_width = TRUE) %>%
+  add_header_above(c(" " = 1, "Pruned tree" = 2, "Random forest" = 2))
+
+# OOB error and mtry for the random forest
+kbl(data.frame(Setting = c("Number of trees",
+                           "Variables tried at each split (mtry)",
+                           "Out-of-bag error"),
+               Value = c(rf$ntree,
+                         rf$mtry,
+                         paste0(round(100 * rf$err.rate[rf$ntree, "OOB"], 1), "%"))),
+    caption = "Random forest settings and out-of-bag error (all rural counties)") %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"), full_width = TRUE)
+```
+
+> Sensitivity is the share of counties **without** a hospital that the model correctly identifies. Specificity is the share **with** a hospital correctly identified.
+
 Classification Q2
 ================================================================================
 
+```{r cq2-models, include=FALSE}
+# PCP = primary care physician; "No PCP" is the second level so the logistic regression models the odds of lacking one
+cq2_data = df %>%
+  transmute(fips_st_cnty, st_name,
+            pcp = factor(ifelse(md_do_pcp_24_nr > 0, "PCP", "No PCP"),
+                         levels = c("PCP", "No PCP")),
+            disability = disbld_civ_nonnstl_18_64_pct_24,
+            elderly = 100 * popn_est_ge65_24 / popn_24,
+            poverty = pers_povty_pct_24,
+            rurality = as.integer(as.character(rural_urban_contnm_23))) %>%
+  na.omit()
+
+cq2_formula = pcp ~ disability + elderly + poverty + rurality
+
+# fitting the model to all counties
+logit = glm(cq2_formula, data = cq2_data, family = binomial)
+
+# coefficient table with odds ratios
+cq2_coef = data.frame(summary(logit)$coefficients, `Odds ratio` = exp(coef(logit)), check.names = FALSE)
+cq2_coef$`Pr(>|z|)` = format.pval(cq2_coef$`Pr(>|z|)`, digits = 2, eps = 0.001)
+
+# model function (passed into the CV function from Classification Q1)
+fit_logit = function(formula, data) {
+  glm(formula, data = data, family = binomial)
+}
+
+# creating folds
+set.seed(4654)
+cq2_cv_data = assign_folds(cq2_data, k = 5)
+
+# running CV; only ~7% of counties lack a PCP, so a county is classified "No PCP" when its
+# predicted probability is above that share instead of 0.5 (at 0.5 almost nothing is flagged)
+cq2_threshold = mean(cq2_data$pcp == "No PCP")
+logit_cv = classification_cv(cq2_cv_data, cq2_formula, fit_logit, k = 5,
+                             positive = "No PCP", threshold = cq2_threshold)
+
+# CV performance
+cq2_actual = logit_cv$actual
+cq2_preds = list("No-information baseline" = logit_cv$baseline,
+                 "Logistic regression" = logit_cv$predicted)
+cq2_perf = data.frame(
+  Model = names(cq2_preds),
+  Accuracy = sapply(cq2_preds, function(p) mean(p == cq2_actual)),
+  `Error rate` = sapply(cq2_preds, function(p) mean(p != cq2_actual)),
+  Sensitivity = sapply(cq2_preds, function(p) mean(p[cq2_actual == "No PCP"] == "No PCP")),
+  Specificity = sapply(cq2_preds, function(p) mean(p[cq2_actual == "PCP"] == "PCP")),
+  check.names = FALSE)
+
+# adding balanced accuracy because of class imbalance
+cq2_perf$`Balanced accuracy` = (cq2_perf$Sensitivity + cq2_perf$Specificity) / 2
+```
+
+Column {data-width=400 .tabset}
+--------------------------------------------------------------------------------
+
+### Question & variables
+
+**Question:** Are counties with higher disability prevalence more likely to lack primary care physicians?
+
+**Data:** `r nrow(cq2_data)` counties (all counties with complete data). `r round(100 * mean(cq2_data$pcp == "No PCP"), 1)`% of them have no primary care physician.
+
+**Response:** primary care physician presence, *PCP* if `md_do_pcp_24_nr > 0` and *No PCP* otherwise.
+
+**Predictors:**
+
+- Disability prevalence: share of civilian adults aged 18-64 with a disability (`disbld_civ_nonnstl_18_64_pct_24`, %).
+- Elderly population: residents aged 65+ as a share of the population (`popn_est_ge65_24` / `popn_24`, %).
+- Poverty rate (`pers_povty_pct_24`, %).
+- Rurality: 2023 Rural-Urban Continuum Code (`rural_urban_contnm_23`), from 1 (most urban) to 9 (most rural).
+
+**How the variables were chosen:** disability prevalence is the variable the question asks about. Age and poverty are related to both disability and physician supply, so they are included to separate their effects from disability's. Rurality is included because physicians are concentrated in metropolitan areas. The elderly population is used as a percentage, since a raw count would mostly measure county size. Rurality is entered as a number, so one coefficient describes how the odds change from urban to rural.
+
+**Method:** logistic regression, evaluated with the same 5-fold spatial cross-validation as Classification Q1 (whole states held out) and compared with the no-information rule, which predicts the most common class (*PCP*) for every county.
+
+### Answer
+
+**No.** Holding age, poverty, and rurality fixed, counties with higher disability prevalence are slightly *less* likely to lack a primary care physician. Each additional percentage point of adults with a disability multiplies the odds of having no PCP by `r round(cq2_coef["disability", "Odds ratio"], 2)`.
+
+**Rurality** is by far the strongest predictor. Each step toward the rural end of the continuum multiplies the odds of having no PCP by `r round(cq2_coef["rurality", "Odds ratio"], 2)`. Counties with an older population (odds ratio `r round(cq2_coef["elderly", "Odds ratio"], 2)` per percentage point) and more poverty (`r round(cq2_coef["poverty", "Odds ratio"], 2)` per point) are also more likely to lack one.
+
+The no-information rule has the lower error rate (`r round(100 * cq2_perf$"Error rate"[1], 1)`% vs. `r round(100 * cq2_perf$"Error rate"[2], 1)`%) only because so few counties lack a PCP: it never identifies a single one. Logistic regression finds `r round(100 * cq2_perf$Sensitivity[2])`% of the counties without a PCP. Its balanced accuracy is `r round(100 * cq2_perf$"Balanced accuracy"[2], 1)`%, compared with `r round(100 * cq2_perf$"Balanced accuracy"[1], 1)`% for the baseline.
+
+Column {data-width=600 .tabset}
+--------------------------------------------------------------------------------
+
+### Coefficients
+
+```{r}
+# coefficient table
+kbl(cq2_coef, digits = 3,
+    caption = "Logistic regression for lacking a primary care physician (all counties)") %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"), full_width = TRUE)
+```
+
+> Coefficients are on the log-odds scale for **No PCP**. The odds ratio is the multiplicative change in the odds of having no PCP for a one-unit increase in the predictor (one percentage point, or one step of the Rural-Urban Continuum Code). Odds ratios above 1 mean a higher chance of lacking a PCP.
+
+### CV performance
+
+```{r}
+# metrics table
+kbl(cq2_perf, digits = 3, row.names = FALSE,
+    caption = "5-fold spatial cross-validation (same state folds for both models)") %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"), full_width = TRUE)
+
+# confusion matrix
+kbl(table(cq2_actual, logit_cv$predicted),
+    caption = "Confusion matrix (rows = actual, columns = predicted)") %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"), full_width = TRUE) %>%
+  add_header_above(c(" " = 1, "Logistic regression" = 2))
+```
+
+> A county is classified as *No PCP* when its predicted probability is above `r round(cq2_threshold, 3)`, the share of counties without a PCP, instead of the usual 0.5. At 0.5 the model flags almost no counties. Sensitivity is the share of counties **without** a PCP that the model correctly identifies. Specificity is the share **with** a PCP correctly identified. Balanced accuracy is the average of the two.
+
 Classification Q3
 ================================================================================
+
+```{r cq3-models, include=FALSE}
+# per-capita rates so the predictors don't just measure county size; response = above/below the median admissions rate
+cq3_data = df %>%
+  transmute(fips_st_cnty, st_name,
+            adm_per_1000 = 1000 * hosp_adm_24 / popn_24,
+            pcp_per_100k = 100000 * md_do_pcp_24_nr / popn_24,
+            beds_per_1000 = 1000 * stgh_hosp_beds_24 / popn_24,
+            income_k = medn_hhi_acs_24 / 1000,
+            poverty = pers_povty_pct_24,
+            rurality = as.integer(as.character(rural_urban_contnm_23))) %>%
+  na.omit()
+
+cq3_median = median(cq3_data$adm_per_1000)
+cq3_data$utilization = factor(ifelse(cq3_data$adm_per_1000 > cq3_median, "Above median", "Below median"),
+                              levels = c("Below median", "Above median"))
+
+cq3_formula = utilization ~ pcp_per_100k + beds_per_1000 + income_k + poverty + rurality
+
+# fitting the model to all counties (MASS:: is used instead of library(MASS) so it doesn't mask dplyr::select)
+lda_fit = MASS::lda(cq3_formula, data = cq3_data)
+
+# LDA output table: class means, class standard deviations (to check the equal-covariance assumption), and LD1 coefficients
+cq3_vars = c("pcp_per_100k", "beds_per_1000", "income_k", "poverty", "rurality")
+cq3_lda_table = data.frame(
+  mean_below = lda_fit$means["Below median", ],
+  mean_above = lda_fit$means["Above median", ],
+  sd_below = sapply(cq3_data[cq3_data$utilization == "Below median", cq3_vars], sd),
+  sd_above = sapply(cq3_data[cq3_data$utilization == "Above median", cq3_vars], sd),
+  ld1 = lda_fit$scaling[, 1])
+
+# standardized LD1 coefficients (raw coefficient x pooled within-class SD) so predictors with different units can be compared;
+# the classes are the same size, so the pooled variance is the average of the two class variances
+cq3_lda_table$ld1_std = cq3_lda_table$ld1 * sqrt((cq3_lda_table$sd_below^2 + cq3_lda_table$sd_above^2) / 2)
+
+# model function (passed into the CV function from Classification Q1)
+fit_lda = function(formula, data) {
+  MASS::lda(formula, data = data)
+}
+
+# creating folds
+set.seed(4654)
+cq3_cv_data = assign_folds(cq3_data, k = 5)
+
+# running CV
+lda_cv = classification_cv(cq3_cv_data, cq3_formula, fit_lda, k = 5, positive = "Above median")
+
+# CV performance; the classes are split at the median so they are balanced, which means
+# accuracy and error rate are enough (no sensitivity/specificity/balanced accuracy needed)
+cq3_actual = lda_cv$actual
+cq3_preds = list("No-information rule" = lda_cv$baseline,
+                 "LDA" = lda_cv$predicted)
+cq3_perf = data.frame(
+  Model = names(cq3_preds),
+  Accuracy = sapply(cq3_preds, function(p) mean(p == cq3_actual)),
+  `Error rate` = sapply(cq3_preds, function(p) mean(p != cq3_actual)),
+  check.names = FALSE)
+```
+
+Column {data-width=400 .tabset}
+--------------------------------------------------------------------------------
+
+### Question & variables
+
+**Question:** Do counties with limited primary care availability experience higher hospital utilization?
+
+**Data:** `r nrow(cq3_data)` counties (all counties with complete data).
+
+**Response:** hospital utilization, *Above median* if the county's hospital admissions per 1,000 residents are above the median of `r round(cq3_median, 1)`, and *Below median* otherwise. Splitting at the median makes the two classes the same size (`r sum(cq3_data$utilization == "Below median")` vs. `r sum(cq3_data$utilization == "Above median")` counties).
+
+**Predictors:**
+
+- Primary care physicians per 100,000 residents (`md_do_pcp_24_nr` / `popn_24`).
+- Hospital beds per 1,000 residents (`stgh_hosp_beds_24` / `popn_24`).
+- Median household income (`medn_hhi_acs_24`, $1,000s).
+- Poverty rate (`pers_povty_pct_24`, %).
+- Rurality: 2023 Rural-Urban Continuum Code (`rural_urban_contnm_23`), from 1 (most urban) to 9 (most rural).
+
+**How the variables were chosen:** primary care physicians per capita is the measure of primary care availability the question asks about. Hospital beds per capita is included because admissions can only happen where there are hospital beds; leaving it out would credit the effect of beds to physicians. Income and poverty affect both access to primary care and how often people are hospitalized. Rurality is included, as in Classification Q2, because both physicians and hospitals are concentrated in metropolitan areas. Physicians and beds are per capita so they don't just measure county size, and rurality is entered as a number, as in Classification Q2.
+
+**Method:** linear discriminant analysis (LDA), evaluated with the same 5-fold spatial cross-validation as Classification Q1 and Q2 (whole states held out) and compared with the no-information rule, which predicts the most common class in the training folds for every county.
+
+### Answer
+
+**No, the opposite.** Counties with *more* primary care physicians are the ones with higher hospital utilization. Above-median counties average `r round(cq3_lda_table["pcp_per_100k", "mean_above"], 1)` physicians per 100,000 residents, compared with `r round(cq3_lda_table["pcp_per_100k", "mean_below"], 1)` for below-median counties. They also have far more hospital beds (`r round(cq3_lda_table["beds_per_1000", "mean_above"], 2)` vs. `r round(cq3_lda_table["beds_per_1000", "mean_below"], 2)` per 1,000 residents) and are less rural. The likely reason is that admissions are counted in the county where the hospital is, and physicians cluster around hospitals. Limited primary care mostly marks counties without much hospital capacity, whose residents are admitted somewhere else.
+
+LDA classifies `r round(100 * cq3_perf$Accuracy[2], 1)`% of counties correctly in cross-validation, for a **test-set error rate of `r round(100 * cq3_perf$"Error rate"[2], 1)`%**. The no-information rule has an error rate of `r round(100 * cq3_perf$"Error rate"[1], 1)`%.
+
+**LDA's covariance assumption:** LDA assumes the predictors in each class follow a multivariate normal distribution with the **same covariance matrix** in both classes, so only the class means differ. That is what makes the boundary between the classes linear. For this data the assumption is questionable:
+
+- Income, poverty, and rurality have similar spreads in both classes.
+- Physicians and beds vary much more among above-median counties (standard deviations `r round(cq3_lda_table["pcp_per_100k", "sd_above"] / cq3_lda_table["pcp_per_100k", "sd_below"], 1)` and `r round(cq3_lda_table["beds_per_1000", "sd_above"] / cq3_lda_table["beds_per_1000", "sd_below"], 1)` times larger).
+- Physicians and beds are also strongly right-skewed with many zeros, and rurality is a 1-9 code, so the normality part doesn't hold either.
+
+The linear boundary is therefore only an approximation. Quadratic discriminant analysis (QDA), which gives each class its own covariance matrix, would relax the assumption. Even so, LDA's error rate shows the approximation is good enough to be useful.
+
+Column {data-width=600 .tabset}
+--------------------------------------------------------------------------------
+
+### LDA output
+
+```{r}
+# LDA output table
+kbl(cq3_lda_table, digits = 3,
+    col.names = c("Below median", "Above median", "Below median", "Above median", "Raw", "Standardized"),
+    caption = "Linear discriminant analysis for above-median hospital admissions (all counties)") %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"), full_width = TRUE) %>%
+  add_header_above(c(" " = 1, "Class mean" = 2, "Class standard deviation" = 2, "LD1 coefficient" = 2))
+```
+
+> LDA predicts the class whose mean is closest after accounting for the shared covariance. The LD1 coefficients weight each predictor in the single discriminant score; higher scores point toward *Above median*. Raw coefficients depend on each predictor's units; the standardized ones (raw × pooled within-class standard deviation) can be compared directly, and show that physicians, beds, and rurality drive the separation. The class standard deviations are the diagonal of each class's covariance matrix. LDA assumes they are equal, and for physicians and beds they clearly are not.
+
+### CV performance
+
+```{r}
+# metrics table
+kbl(cq3_perf, digits = 3, row.names = FALSE,
+    caption = "5-fold spatial cross-validation (same state folds for both models)") %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"), full_width = TRUE)
+
+# confusion matrix
+kbl(table(cq3_actual, lda_cv$predicted),
+    caption = "Confusion matrix (rows = actual, columns = predicted)") %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"), full_width = TRUE) %>%
+  add_header_above(c(" " = 1, "LDA" = 2))
+```
+
+> The classes are balanced by construction, so accuracy and error rate are appropriate summaries. The no-information rule scores below 50% because the majority class in the training folds is often the minority in the held-out states.
 
 Conclusions
 ================================================================================
