@@ -186,6 +186,8 @@ The AHRF 2025-2026 (CY2024) release uses the latest health resources needs and s
 
 https://data.hrsa.gov/data/download?programBureau=Health+Workforce
 
+Link to the data: https://drive.google.com/file/d/1q_xLr2tQO5hS1T6jn4X51ITHBVEQ3FiF/view?usp=sharing
+
 ### Original variables
 
 | Variable | Description | Unit | Category |
@@ -229,8 +231,75 @@ Table of the variables
 Exploratory data analysis
 ================================================================================
 
+```{r eda-data, include=FALSE}
+library(ggplot2)
+library(kableExtra)
 
-Column {data-width=600}
+# Feature engineering: per-capita rates so counties of different sizes can be compared
+df = df %>%
+  mutate(beds_per_1000 = 1000 * stgh_hosp_beds_24 / popn_24,
+         adm_per_1000 = 1000 * hosp_adm_24 / popn_24,
+         physicians_per_1000 = 1000 * md_do_pcp_24_nr / popn_24,
+         elderly_pct = 100 * popn_est_ge65_24 / popn_24,
+         income_k = medn_hhi_acs_24 / 1000)
+
+# summary statistics
+eda_vars = c("Hospital beds per 1,000" = "beds_per_1000",
+             "Hospital admissions per 1,000" = "adm_per_1000",
+             "Primary care physicians per 1,000" = "physicians_per_1000",
+             "Population aged 65+ (%)" = "elderly_pct",
+             "Adults 18-64 with a disability (%)" = "disbld_civ_nonnstl_18_64_pct_24",
+             "Median household income ($1,000s)" = "income_k",
+             "Poverty rate (%)" = "pers_povty_pct_24",
+             "Unemployment rate (%)" = "unemply_rate_ge16_24",
+             "Population density (people per sq. mi)" = "popn_densty_per_squr_mi_20")
+eda_summary = data.frame(
+  Variable = names(eda_vars),
+  N = sapply(df[eda_vars], function(x) sum(!is.na(x))),
+  Mean = sapply(df[eda_vars], mean, na.rm = TRUE),
+  Median = sapply(df[eda_vars], median, na.rm = TRUE),
+  SD = sapply(df[eda_vars], sd, na.rm = TRUE),
+  Min = sapply(df[eda_vars], min, na.rm = TRUE),
+  Max = sapply(df[eda_vars], max, na.rm = TRUE))
+
+# healthcare supply and use by rurality
+eda_rucc = df %>%
+  filter(!is.na(rural_urban_contnm_23)) %>%
+  group_by(RUCC = rural_urban_contnm_23) %>%
+  summarise(Counties = n(),
+            `No hospital (%)` = 100 * mean(hosp_24 == 0, na.rm = TRUE),
+            `No PCP (%)` = 100 * mean(md_do_pcp_24_nr == 0, na.rm = TRUE),
+            `Median beds per 1,000` = median(beds_per_1000, na.rm = TRUE),
+            `Median admissions per 1,000` = median(adm_per_1000, na.rm = TRUE),
+            `Median PCPs per 1,000` = median(physicians_per_1000, na.rm = TRUE))
+```
+
+Column {data-width=400 .tabset}
+--------------------------------------------------------------------------------
+
+### Summary statistics
+
+```{r}
+# summary statistics table
+kbl(eda_summary, digits = 2, row.names = FALSE,
+    caption = "Summary statistics for all counties") %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"), full_width = TRUE)
+```
+
+> Every per-capita measure is strongly right-skewed (the mean is well above the median), so the plots use a log scale for them.
+
+### By rurality
+
+```{r}
+# rurality table
+kbl(eda_rucc, digits = 1,
+    caption = "Healthcare supply and use by Rural-Urban Continuum Code (RUCC)") %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"), full_width = TRUE)
+```
+
+> RUCC 1-3 are metropolitan counties and 4-9 are nonmetropolitan (rural), with 9 the most rural. Counties without a hospital or a primary care physician are most common in the most rural codes (8-9). That pattern motivated Classification Q1 and Q2 and the use of rurality as a predictor.
+
+Column {data-width=600 .tabset}
 --------------------------------------------------------------------------------
 
 ### Hospital bed availability
@@ -278,8 +347,80 @@ leaflet(abstract_map) %>%
   )
 ```
 
+### Beds by rurality
 
+```{r message=FALSE, warning=FALSE}
+# hospital beds per 1,000 by rurality
+ggplot(df %>% filter(!is.na(rural_urban_contnm_23)),
+       aes(x = factor(rural_urban_contnm_23), y = log1p(beds_per_1000))) +
+  geom_boxplot(fill = "steelblue", alpha = 0.6) +
+  labs(title = "Hospital bed availability by rurality",
+       x = "Rural-Urban Continuum Code (1 = most urban, 9 = most rural)",
+       y = "Hospital beds per 1,000 residents (log)") +
+  theme_minimal()
+```
 
+> Bed availability changes with rurality, and the spread within each code is large. That motivated Regression Q1 (geography and bed availability).
+
+### Density vs. beds
+
+```{r message=FALSE, warning=FALSE}
+# population density vs. hospital beds per 1,000
+ggplot(df, aes(x = log1p(popn_densty_per_squr_mi_20), y = log1p(beds_per_1000))) +
+  geom_point(alpha = 0.3) +
+  geom_smooth(method = "loess", se = FALSE) +
+  labs(title = "Population density vs. hospital beds per 1,000",
+       x = "Population density, people per sq. mi (log)",
+       y = "Hospital beds per 1,000 residents (log)") +
+  theme_minimal()
+```
+
+> Many low-density counties have no beds at all (the points along the bottom). That motivated Regression Q1 and the question of which rural counties lack a hospital (Classification Q1).
+
+### Admissions vs. age
+
+```{r message=FALSE, warning=FALSE}
+# percent aged 65+ vs. hospital admissions per 1,000
+ggplot(df, aes(x = elderly_pct, y = log1p(adm_per_1000))) +
+  geom_point(alpha = 0.3) +
+  geom_smooth(method = "loess", se = FALSE) +
+  labs(title = "Elderly population vs. hospital admissions per 1,000",
+       x = "Population aged 65+ (%)",
+       y = "Hospital admissions per 1,000 residents (log)") +
+  theme_minimal()
+```
+
+> Older counties might be expected to use hospitals more, but there is no clear upward trend. The many counties at zero have no hospital, so their residents are admitted elsewhere. That motivated Regression Q2.
+
+### Physicians vs. income
+
+```{r message=FALSE, warning=FALSE}
+# median household income vs. primary care physicians per 1,000
+ggplot(df, aes(x = income_k, y = log1p(physicians_per_1000))) +
+  geom_point(alpha = 0.3) +
+  geom_smooth(method = "loess", se = FALSE) +
+  labs(title = "Median household income vs. primary care physicians per 1,000",
+       x = "Median household income ($1,000s)",
+       y = "Primary care physicians per 1,000 residents (log)") +
+  theme_minimal()
+```
+
+> Higher-income counties tend to have more primary care physicians per resident. That motivated Regression Q3.
+
+### Admissions vs. physicians
+
+```{r message=FALSE, warning=FALSE}
+# primary care physicians per 1,000 vs. hospital admissions per 1,000
+ggplot(df, aes(x = log1p(physicians_per_1000), y = log1p(adm_per_1000))) +
+  geom_point(alpha = 0.3) +
+  geom_smooth(method = "loess", se = FALSE) +
+  labs(title = "Primary care physicians vs. hospital admissions per 1,000",
+       x = "Primary care physicians per 1,000 residents (log)",
+       y = "Hospital admissions per 1,000 residents (log)") +
+  theme_minimal()
+```
+
+> Counties with more primary care physicians tend to have *more* admissions, not fewer. That motivated Classification Q3.
 
 Regression Q1
 ================================================================================
@@ -1322,5 +1463,97 @@ kbl(table(cq3_actual, lda_cv$predicted),
 Conclusions
 ================================================================================
 
+Column {data-width=500 .tabset}
+--------------------------------------------------------------------------------
+
+### Regression Q1
+
+**Question:** How do geographic characteristics relate to hospital bed availability?
+
+**Answer:** Only weakly. The pruned regression tree shrank to a single node and matched the baseline, and the random forest lowered MAE by only 4.2% while slightly raising RMSE. Land area, population density, and rurality alone predict little about a county's hospital beds.
+
+**Why it matters:** Hospital capacity is shaped by more than geography, and hospitals serve regional populations rather than single counties. Planners assessing bed shortages need to look at regional hospital markets, not just county maps.
+
+### Regression Q2
+
+**Question:** Do counties with older and more disabled populations experience higher hospital utilization?
+
+**Answer:** No. There is a weak *negative* relationship: counties with more older and disabled residents have slightly fewer admissions per 1,000. The model explains only 3% of the variation and improves on the baseline by 1-2% in cross-validation.
+
+**Why it matters:** Admissions are counted where hospitals are, so older and disabled residents of rural counties who travel elsewhere for care don't show up in their own county's numbers. Planning based on local admission counts can understate these groups' needs.
+
+### Regression Q3
+
+**Question:** Does greater economic success translate into better access to primary care doctors?
+
+**Answer:** To a limited extent. Higher median income and lower unemployment are associated with more primary care physicians per resident. Multiple linear regression beat the baseline by about 4-5%, and ridge regression added nothing.
+
+**Why it matters:** Lower-income counties tend to have fewer primary care doctors, which can widen existing health gaps. Programs that encourage physicians to practice in underserved areas may help offset this.
+
+Column {data-width=500 .tabset}
+--------------------------------------------------------------------------------
+
+### Classification Q1
+
+**Question:** Are economically disadvantaged rural counties more likely to lack a local hospital?
+
+**Answer:** Only weakly. The tree (77.4% accuracy) and random forest (78.8%) barely beat the no-information rule (76.1%), though their balanced accuracy is clearly higher (63-65% vs. 50%). Small population is the strongest predictor; among small counties, higher unemployment adds some risk.
+
+**Why it matters:** Lacking a hospital is mainly a problem of too few people to support one, not of poverty alone. Efforts to keep rural hospitals open should look at population size and patient volume, not just economic indicators.
+
+### Classification Q2
+
+**Question:** Are counties with higher disability prevalence more likely to lack primary care physicians?
+
+**Answer:** No. Holding age, poverty, and rurality fixed, higher disability prevalence is linked to slightly *lower* odds of lacking a primary care physician. Rurality is by far the strongest predictor, and the logistic regression reaches 76% balanced accuracy vs. 50% for the baseline.
+
+**Why it matters:** Physician shortages follow rurality rather than disability rates. Recruiting doctors or expanding telehealth in the most rural counties would reach the residents, including those with disabilities, who face the longest trips to care.
+
+### Classification Q3
+
+**Question:** Do counties with limited primary care availability experience higher hospital utilization?
+
+**Answer:** No, the opposite. Counties with more primary care physicians have higher admission rates, mainly because physicians cluster around hospitals. LDA classifies 77% of counties correctly (23% error) vs. a 54% error rate for the baseline.
+
+**Why it matters:** County admission rates mostly reflect where hospitals are, not how often residents need hospital care. Judging whether primary care reduces hospitalizations requires data on where patients live, not where they're treated.
+
 Team contributions and references
 ================================================================================
+
+Column {data-width=500}
+--------------------------------------------------------------------------------
+
+### Team contributions
+
+**Liam**
+
+- Found the data
+- Built the Abstract page
+- Built the Data & Dictionary page
+- Contributed to the early exploratory data analysis
+- Answered all of the regression research questions
+
+**Camden**
+
+- Did most of the exploratory data analysis
+- Answered all of the classification research questions
+- Built the Conclusions page
+- Built the Team contributions and references page
+
+Column {data-width=500}
+--------------------------------------------------------------------------------
+
+### References
+
+**Data**
+
+- Health Resources and Services Administration (HRSA), U.S. Department of Health and Human Services. *Area Health Resources Files (AHRF), 2025-2026 release (CY2024 data).* https://data.hrsa.gov/data/download?programBureau=Health+Workforce
+- Link to the data: https://drive.google.com/file/d/1q_xLr2tQO5hS1T6jn4X51ITHBVEQ3FiF/view?usp=sharing
+
+**Software**
+
+- R packages:
+  - **Dashboard and tables:** flexdashboard, kableExtra
+  - **Data and maps:** dplyr, sf, tigris, leaflet
+  - **Plots:** ggplot2
+  - **Models:** rpart and rpart.plot (classification and regression trees), randomForest (random forests), glmnet (ridge regression), MASS (linear discriminant analysis)
