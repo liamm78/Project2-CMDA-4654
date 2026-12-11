@@ -36,8 +36,6 @@ county_map = counties %>%
 
 ```
 
-Use spatial cross validation so that each county is in the training dataset but also in the test one. 
-
 ```{r}
 set.seed(123)
 
@@ -90,12 +88,26 @@ test = split$test
 
 model = model_function(formula, train)
 
+if (inherits(model, "cv.glmnet")) { # requires a different predict parameter
+
+  x_test = model.matrix(formula, data = test)[, -1, drop = FALSE]
+
+  predictions = as.numeric(
+    predict(model, newx = x_test, s = "lambda.min")
+  )
+
+} else {
+
+  predictions = as.numeric(predict(model, newdata = test))
+
+}
+
 
 fold_results = data.frame(
       fips_st_cnty = test$fips_st_cnty,
       fold_id = i,
       actual = test[[response]],
-      predicted = as.numeric(predict(model, newdata = test)),
+      predicted = predictions,
       baseline = mean(train[[response]])
     )
 
@@ -114,32 +126,143 @@ return(results)
 Abstract
 ================================================================================
 
+Column {data-width=400}
+--------------------------------------------------------------------------------
+
+### Abstract
+
+**Healthcare Accessibility Across the United States**
+
+Healthcare availability and utilization vary considerably across the United States. 
+This study investigates how geographic, demographics, socioeconomic characteristics
+relate to county-level healthcare accessibility using data from the Area Health Resource Files (AHRF)
+
+We answered six research questions. The first three used regression, and the last three used classification.
+
+- Q1: How do geographic characteristics relate to hospital bed availability?
+
+- Q2: Do counties with older and more disabled populations experience higher hospital utilization? 
+
+- Q3: Does greater economic success translate into better access to primary care doctors?
+
+- Q4: Are economically disadvantaged rural counties more likely to lack a local hospital?
+
+- Q5: Are counties with higher disability prevalence more likely to lack primary care physicians?
+
+- Q6: Do counties with limited primary care availability experience higher hospital utilization? 
+
+
+Models were evaluated using 5-fold spatial cross-validation, in which entire 
+states were held out and assigned to folds to reduce spatial leakage. Model performance 
+was compared against baseline predictions.
+
+### Key findings
+
+**Regression**
+
+- Geographic characteristics alone have limited predictive power for hospital bed availability.
+- Elderly population and disability percentages have weak negative associations with hospital admissions.
+- Economic characteristics provide modest predictive improvements for primary care physician availability.
+
+**Classification**
+
+- Population size is an important predictor of hospital presence in rural counties.
+- Demographic and socioeconomic characteristics help identify counties lacking primary care physicians.
+- Healthcare infrastructure is informative for classifying counties with higher hospital utilization.
+
+
+
 Data & Dictionary
 ================================================================================
+
+Column {data-width=400 .tabset}
+--------------------------------------------------------------------------------
+
+### Dataset Overview
+
+The Health Resources and Services Administration (HRSA) of the U.S. Department of Health and Human Services (DHHS) releases a new version of the Area Health Resources Files (AHRF) annually. 
+
+The AHRF 2025-2026 (CY2024) release uses the latest health resources needs and supply data available through calendar year (CY) 2024. These files include extensive data on health professions and sociodemographic characteristics available at the county level, as well as broader data on health professions and demographic, workforce, and training characteristics available at the state and national levels. 
+
+https://data.hrsa.gov/data/download?programBureau=Health+Workforce
+
+### Original variables
+
+| Variable | Description | Unit | Category |
+|---|---|---|---|
+| `hosp_24` | Number of hospitals | Count | Healthcare supply |
+| `stgh_hosp_beds_24` | Short-term general hospital beds | Count | Healthcare supply |
+| `stgh_rn_ft_incl_nh_24` | Full-time registered nurses | Count | Healthcare supply |
+| `md_do_pcp_24_nr` | Primary care physicians | Count | Healthcare supply |
+| `hosp_adm_24` | Hospital admissions | Count | Healthcare demand |
+| `popn_24` | Total population | People | Healthcare demand |
+| `popn_est_ge65_24` | Population aged 65 and older | People | Healthcare demand |
+| `disbld_civ_nonnstl_18_64_pct_24` | Noninstitutionalized civilian population aged 18–64 with disabilities | Percentage | Healthcare demand |
+| `rural_urban_contnm_23` | Rural-Urban Continuum Code | Ordinal (1–9) | Geographic |
+| `land_area_mi2_20` | County land area | Square miles | Geographic |
+| `popn_densty_per_squr_mi_20` | Population density | People per square mile | Geographic |
+| `medn_hhi_acs_24` | Median household income | USD | Socioeconomic |
+| `pers_povty_pct_24` | Population below the poverty threshold | Percentage | Socioeconomic |
+| `unemply_rate_ge16_24` | Unemployment rate, ages 16 and older | Percentage | Socioeconomic |
+| `fips_st_cnty` | State and county FIPS code | 5-digit code | Identifier |
+| `cnty_name` | County name | Text | Identifier |
+| `st_name` | State name | Text | Identifier |
+
+### Engineered variables
+
+| Variable | Description | Transformation |
+|---|---|---|
+| `beds_per_1000` | Hospital bed availability | Hospital beds / population × 1,000 |
+| `adm_per_1000` | Hospital utilization | Hospital admissions / population × 1,000 |
+| `elderly_pct` | Elderly population percentage | Population aged 65+ / population × 100 |
+| `physicians_per_1000` | Primary care physician availability | PCP count / population × 1,000 |
+| `pcp_per_100k` | Primary care physician availability | PCP count / population × 100,000 |
+| `income_k` | Median household income in thousands | Median household income / 1,000 |
+| `pop_k` | Population in thousands | Population / 1,000 |
+| `hospital` | Hospital presence | Hospital if count > 0, otherwise No hospital |
+| `pcp` | Primary care physician presence | PCP if count > 0, otherwise No PCP |
+| `utilization` | Relative hospital utilization | Above median or Below median admissions rate |
+| `fold_id` | Spatial cross-validation fold | State-based assignment to folds 1–5 |
+
+Table of the variables
 
 Exploratory data analysis
 ================================================================================
 
-Example population density cloropleth map
+
+Column {data-width=600}
+--------------------------------------------------------------------------------
+
+### Hospital bed availability
 
 ```{r}
+abstract_map = county_map %>%
+  mutate(
+    beds_per_1000 = 1000 * stgh_hosp_beds_24 / popn_24,
+    beds_per_1000 = ifelse(
+      is.finite(beds_per_1000), beds_per_1000, NA_real_
+    ),
+    display_beds = pmin(beds_per_1000, 10)
+  ) %>%
+  st_transform(4326)
+
 pal = colorNumeric(
-  palette = "YlOrRd",
-  domain = log1p(county_map$popn_densty_per_squr_mi_20)
+  palette = "Blues",
+  domain = c(0, 10),
+  na.color = "#bdbdbd"
 )
 
-leaflet(county_map) %>%
-  addProviderTiles(provider = "CartoDB.Positron") %>%
+leaflet(abstract_map) %>%
   setView(lng = -98, lat = 39, zoom = 4) %>%
   addPolygons(
-    fillColor = ~pal(log1p(popn_densty_per_squr_mi_20)),
-    fillOpacity = 0.8,
+    fillColor = ~pal(display_beds),
+    fillOpacity = 0.85,
     weight = 0.3,
     color = "white",
     label = ~paste(
       cnty_name, st_name,
-      "| Population density:",
-      popn_densty_per_squr_mi_20
+      "| Hospital beds per 1,000 residents:",
+      round(beds_per_1000, 2)
     ),
     highlightOptions = highlightOptions(
       weight = 2,
@@ -149,37 +272,45 @@ leaflet(county_map) %>%
   ) %>%
   addLegend(
     pal = pal,
-    values = ~popn_densty_per_squr_mi_20,
-    title = "Population Density",
+    values = c(0, 10),
+    title = "Beds per 1,000 (capped at 10)",
     position = "bottomright"
   )
-
 ```
+
+
+
 
 Regression Q1
 ================================================================================
 
-Q1. How do geographic characteristics relate to hospital bed availability?
-
-```{r}
+```{r rq1-models, include=FALSE}
+# Regression model functions
+library("randomForest")
 library("rpart")    # Regression trees
 library("rpart.plot")
 
 
-df$beds_per_1000 = 1000 * df$stgh_hosp_beds_24 / df$popn_24
-
-df$rural_urban_contnm_23 = factor(df$rural_urban_contnm_23)
-
-
-```
-
-```{r}
-# Regression model functions
-library("randomForest")
-
-
 fit_tree = function(formula, data) {
-  rpart(formula, data = data, method = "anova")
+  tree_full = rpart(formula, 
+        data = data, 
+        method = "anova",
+        control = rpart.control(cp = 0)
+  )
+  # Pruning
+        
+  cp_table = tree_full$cptable
+  # choose tree with least error
+  min_idx = which.min(cp_table[, "xerror"])
+  
+  threshold = cp_table[min_idx, "xerror"] +
+    cp_table[min_idx, "xstd"]
+
+  best_cp = cp_table[
+    which(cp_table[, "xerror"] <= threshold)[1], "CP"
+  ]
+
+  prune(tree_full, cp = best_cp)
 }
 
 fit_rf = function(formula, data) {
@@ -196,10 +327,15 @@ fit_baseline = function(formula, data) {
   lm(update(formula, . ~ 1), data = data)
 }
 
-```
 
-```{r}
 # Question 1
+
+# Feature engineering
+
+df$beds_per_1000 = 1000 * df$stgh_hosp_beds_24 / df$popn_24
+
+df$rural_urban_contnm_23 = factor(df$rural_urban_contnm_23)
+
 
 q1_data = df %>%
   filter(
@@ -214,17 +350,127 @@ q1_formula = beds_per_1000 ~
   popn_densty_per_squr_mi_20 +
   rural_urban_contnm_23
 
+# 5 fold spatial cross validation, to evaluate predictive performance
+
 tree_results = regression_cv(q1_data, q1_formula, fit_tree, k = 5)
 
 rf_results = regression_cv(q1_data, q1_formula, fit_rf, k = 5)
 
 baseline_results = regression_cv(q1_data, q1_formula, fit_baseline, k = 5)
 
+# Full fit, to visualize relationships
+
+q1_tree_full = rpart(
+  q1_formula,
+  data = q1_data,
+  method = "anova",
+  control = rpart.control(cp = 0)
+)
+
+q1_tree = fit_tree(q1_formula, q1_data)
+
+q1_rf = fit_rf(q1_formula, q1_data)
+
 ```
 
-Performance (RMSE and MAE)
+
+Column {data-width=400 .tabset}
+--------------------------------------------------------------------------------
+
+### Question & variables
+
+**Question:** How do geographic characteristics relate to hospital bed availability?
+
+**Data:** `r nrow(q1_data)` counties with complete predictor and response data.
+
+**Response:** Hospital beds per 1,000 residents.
+
+**Predictors:**
+
+- Land area (`land_area_mi2_20`)
+- Population density (`popn_densty_per_squr_mi_20`)
+- Rural-Urban Continuum Code (`rural_urban_contnm_23`)
+
+**Method:** A regression tree and random forest evaluated using
+5-fold spatial cross-validation and compared against a baseline
+that predicts the training-set mean.
+
+### Answer
+
+**Only weakly.** Geographic characteristics alone have little predictive power
+for predicting county hospital bed availability
+
+Under the pruned tree, the regression tree was reduced to a single node, predicting
+approximatly 2.2 hospital beds per 1000 residents for every county. Its spatial CV
+performance was identical to the baseline
+
+The random forest reduced MAE by 4.2% but slightly increased RMSE, indicating limited improvement over the baseline. 
+Land area was the most important geographic predictor, followed by rurality, while population density had a negative
+importance. 
+
+The random forest frequently overestimates and underestimates
+hospital bed availability in counties across the Great Plains
+and Mountain West, while counties along the East and West
+Coasts appear to be more predictable.
+
+Column {data-width=600 .tabset}
+--------------------------------------------------------------------------------
+
+### Pruned tree
 
 ```{r}
+rpart.plot(
+  q1_tree,
+  main = "Pruned regression tree: Hospital bed availability"
+)
+```
+
+### Tree Size
+
+```{r fig.width=9, fig.height=5}
+
+par(mar = c(5, 4, 7, 2))
+plotcp(q1_tree_full)
+title("10-fold CV error by tree size", line = 5)
+
+```
+
+### Random forest
+
+```{r fig.width=9, fig.height=5}
+q1_rf = fit_rf(q1_formula, q1_data)
+importance(q1_rf)
+varImpPlot(q1_rf, type = 1)
+```
+
+```{r}
+# RF metrics
+
+rf_settings = data.frame(
+  Setting = c(
+    "Number of trees",
+    "Variables tried at each split (mtry)",
+    "Out-of-bag RMSE",
+    "Out-of-bag R-squared"
+  ),
+  Value = c(
+    q1_rf$ntree,
+    q1_rf$mtry,
+    round(sqrt(tail(q1_rf$mse, 1)), 3),
+    round(tail(q1_rf$rsq, 1), 3)
+  )
+)
+
+knitr::kable(rf_settings, row.names = FALSE)
+```
+
+### CV performance
+
+```{r}
+
+# Performance (RMSE and MAE)
+
+
 rmse = function(x) sqrt(mean(x^2))
 mae = function(x) mean(abs(x))
 
@@ -244,12 +490,14 @@ performance = data.frame(
   )
 )
 
-performance
+knitr::kable(performance, digits = 3, row.names = FALSE) # display the table
 ```
 
-Visualize question 1 residuals (Using the Random Forest model)
+### Residual Map 
 
 ```{r}
+# Visualize question 1 residuals (Using the Random Forest model)
+
 limit = 5
 
 residual_map = county_map %>%
@@ -288,35 +536,20 @@ leaflet(residual_map) %>%
   addLegend(
     pal = pal,
     values = c(-limit, limit),
-    title = "Residual (Beds per 1,000), capped at ±5",
+    title = "Residual (Beds per 1,000), capped at 5",
     position = "bottomright"
   )
 
 ```
 
 
-Results
 
-The random forest model frequently overestimates and underestimates the number of hospital beds per 1,000 residents by substantial margins in counties across the Great Plains and Mountain West, while counties along the East and West Coasts appear to be more predictable.
-
-Nethier the regression tree nor the random forest outperformed the baseline in RMSE or MAE. This suggests that geographic characteristics (land area, population density, and rural-urban classification) alone have limited predictive power for county-level hospital bed availability.
-
-
-
-
-Hospitals generally serve regional populations, not just within their own county
 
 Regression Q2
 ================================================================================
 
-Q2. Do counties with older and more disabled populations experience higher hospital utilization? 
-Predictors: popn_est_ge65_24 (Population above 65)
-Response: hosp_adm_24 (Hospital admissions per 1000 residents)
+```{r rq2-models, include = FALSE}
 
-Method: Multiple Linear Regression
-
-
-```{r}
 # Regression model functions
 
 fit_mlr = function(formula, data) {
@@ -327,11 +560,6 @@ fit_baseline = function(formula, data) {
   lm(update(formula, . ~ 1), data = data)
 }
 
-```
-
-# Question 2
-
-```{r}
 
 df$adm_per_1000 = 1000 * df$hosp_adm_24 / df$popn_24
 
@@ -339,50 +567,95 @@ df$elderly_pct = 100 * df$popn_est_ge65_24 / df$popn_24
 
 q2_data = df %>%
   filter(
-    is.finite(hosp_adm_24),
-    !is.na(popn_est_ge65_24),
-    !is.na(disbld_civ_nonnstl_18_64_pct_24),
+    is.finite(adm_per_1000),
+    is.finite(elderly_pct),
+    is.finite(disbld_civ_nonnstl_18_64_pct_24)
   )
 
 q2_formula = adm_per_1000  ~ elderly_pct + disbld_civ_nonnstl_18_64_pct_24
 
 
-mlr_results = regression_cv(q1_data, q1_formula, fit_mlr, k = 5)
+mlr_results = regression_cv(q2_data, q2_formula, fit_mlr, k = 5)
 
-baseline_results = regression_cv(q1_data, q1_formula, fit_baseline, k = 5)
-
+baseline_results = regression_cv(q2_data, q2_formula, fit_baseline, k = 5)
 ```
 
-Performance (RMSE and MAE)
+
+Column {data-width=400 .tabset}
+--------------------------------------------------------------------------------
+
+### Question & variables
+
+**Question:** Do counties with older and more disabled populations experience higher hospital utilization? 
+
+**Response:** Hospital admissions per 1,000 residents (`adm_per_1000`).
+
+**Predictors:**
+- Percentage of residents aged 65 and older (`elderly_pct`)
+- Percentage of disabled residents aged 18–64 (`disbld_civ_nonnstl_18_64_pct_24`)
+
+**Method:** Multiple linear regression evaluated using 5-fold spatial cross-validation and compared against a baseline that predicts the training-set mean.
+
+### Answer
+
+**No, but there is a weak negative relationship.** Counties with higher percentages of older and disabled
+people tend to have lower hospital admissions per 1000 residents. 
+
+Both predictors are statistically significant, but the multiple linear regression model
+explains only *3.04%* of variation in hospital admissions.  
+
+Under 5 fold spatial cross-validation, the model reduced RMSE by *1.4%* and MAE by *2.3%* compared to the baseline,
+indicating marginal improvements in predictions.
+
+One possible explanation is that counties with older and disabled populations, especially in rural enviroments, may have limited access
+to local hospilities and instead have to travel to neighboring counties. 
+
+
+Column {data-width=600 .tabset}
+--------------------------------------------------------------------------------
+
+### Coefficients
 
 ```{r}
+q2_model = lm(q2_formula, data = q2_data)
+summary(q2_model)
+```
+
+### CV performance
+
+```{r}
+# Performance (RMSE and MAE)
+
 rmse = function(x) sqrt(mean(x^2))
 mae = function(x) mean(abs(x))
 
 performance = data.frame(
-  Model = c("Baseline", "Regression Tree", "Random Forest"),
+  Model = c("Baseline", "Multiple Linear Regression"),
 
   RMSE = c(
     rmse(baseline_results$residual),
-    rmse(mlr_results$residual),
-]  ),
+    rmse(mlr_results$residual)
+  ),
 
   MAE = c(
     mae(baseline_results$residual),
-    mae(mlr_results$residual),
+    mae(mlr_results$residual)
   )
 )
 
-performance
+knitr::kable(performance, digits = 3, row.names = FALSE)
 ```
 
-Visualize question 1 residuals (Using the Random Forest model)
+
+### Residual Map
+
+Visualize question 2 residuals (Using the Random Forest model)
 
 ```{r}
-limit = 100
+limit = 10
 
 residual_map = county_map %>%
-  left_join(rf_results, by = c("GEOID" = "fips_st_cnty")) %>%
+  left_join(mlr_results, by = c("GEOID" = "fips_st_cnty")) %>%
   st_transform(4326)
 
 residual_map$display_residual = pmax(
@@ -426,6 +699,175 @@ leaflet(residual_map) %>%
 
 Regression Q3
 ================================================================================
+
+```{r rq3-models, include = FALSE}
+library(glmnet)
+
+# Regression model functions
+
+fit_rr = function(formula, data) {
+  x = model.matrix(formula, data = data)[, -1, drop = FALSE]
+  y = data[[all.vars(formula)[1]]]
+
+  model = cv.glmnet(
+    x, y,
+    alpha = 0, # ridge regression
+    foldid = as.integer(factor(data$fold_id)), # mantain slate grouping in cross val
+    standardize = TRUE
+  )
+  return(model)
+}
+
+fit_baseline = function(formula, data) {
+  lm(update(formula, . ~ 1), data = data)
+}
+
+# Featur eengineering
+df$physicians_per_1000 = 1000 * df$md_do_pcp_24_nr / df$popn_24
+
+q3_data = df %>%
+  filter(
+    is.finite(physicians_per_1000),
+    is.finite(medn_hhi_acs_24),
+    is.finite(pers_povty_pct_24),
+    is.finite(unemply_rate_ge16_24),
+    !is.na(fold_id)
+  )
+
+# Formula
+q3_formula = physicians_per_1000  ~ medn_hhi_acs_24 + pers_povty_pct_24 + unemply_rate_ge16_24
+
+
+q3_ridge_reg_results = regression_cv(q3_data, q3_formula, fit_rr, k = 5)
+
+q3_mlr_results = regression_cv(q3_data, q3_formula, fit_mlr, k = 5)
+
+q3_baseline_results = regression_cv(q3_data, q3_formula, fit_baseline, k = 5)
+
+# Performance 
+
+rmse = function(x) sqrt(mean(x^2))
+mae = function(x) mean(abs(x))
+
+q3_model = fit_rr(q3_formula, q3_data)
+
+
+```
+
+Column {data-width=400 .tabset}
+--------------------------------------------------------------------------------
+
+### Question & variables
+
+**Question:** Does greater economic success translate into better access to primary care doctors?
+
+**Response:**: Physicians per 1,000 residents (`physicians_per_1000`)
+
+**Predictors:** Median household income, unemployment rate, poverty rate
+- Median household income (`medn_hhi_acs_24`)
+- Unemployment rate percentage (`unemply_rate_ge16_24`)
+- Poverty rate percentage (`pers_povty_pct_24`)
+
+
+**Method:** Ridge regression evaluated using 5-fold spatial cross-validation and compared against multiple linear regression and a baseline that predicts the training-set mean.
+
+
+### Answer
+
+**To a limited extent.** Higher household median income and lower unemployment rate
+are associated with greater primary-care physician availability. However, poverty rate has a 
+positive coefficient
+
+Under 5-fold spatial cross-validation, multiple linear regression reduced RMSE by 3.8% and MAE by 5.2% compared to the baseline, suggesting a modest improvement in predictive performance.
+
+Ridge regression performed slightly worse than multiple linear regression, suggesting the regularization parameter provided little contribution in this case
+
+
+Column {data-width=600 .tabset}
+--------------------------------------------------------------------------------
+
+### Coefficients
+
+```{r}
+q3_model$lambda.min
+coef(q3_model, s = "lambda.min")
+```
+
+### Regularization parameter selection
+
+```{r fig.width=9, fig.height=5}
+plot(q3_model)
+```
+
+### CV performance
+
+```{r}
+
+q3_performance = data.frame(
+  Model = c("Baseline", "Multiple Linear Regression", "Ridge Regression"),
+
+  RMSE = c(
+    rmse(q3_baseline_results$residual),
+    rmse(q3_mlr_results$residual),
+    rmse(q3_ridge_reg_results$residual)
+  ),
+
+  MAE = c(
+    mae(q3_baseline_results$residual),
+    mae(q3_mlr_results$residual),
+    mae(q3_ridge_reg_results$residual)
+  )
+)
+
+knitr::kable(q3_performance, digits = 3, row.names = FALSE)
+```
+
+### Residual Map
+
+```{r}
+limit = 1
+
+residual_map = county_map %>%
+  left_join(q3_ridge_reg_results, by = c("GEOID" = "fips_st_cnty")) %>%
+  st_transform(4326)
+
+residual_map$display_residual = pmax(
+  -limit, pmin(limit, residual_map$residual)
+)
+
+pal = colorNumeric(
+  palette = "RdBu",
+  domain = c(-limit, limit),
+  na.color = "#bdbdbd"
+)
+
+leaflet(residual_map) %>%
+  setView(lng = -98, lat = 39, zoom = 4) %>%
+  addPolygons(
+    fillColor = ~pal(display_residual),
+    fillOpacity = 0.8,
+    weight = 0.3,
+    color = "white",
+    label = ~paste(
+      cnty_name, st_name,
+      "| Actual:", round(actual, 2),
+      "| Predicted:", round(predicted, 2),
+      "| Residual:", round(residual, 2)
+    ),
+    highlightOptions = highlightOptions(
+      weight = 2,
+      color = "black",
+      bringToFront = TRUE
+    )
+  ) %>%
+  addLegend(
+    pal = pal,
+    values = c(-limit, limit),
+    title = "Residual (Number of physicians/doctors) per 1000 people",
+    position = "bottomright"
+  )
+
+```
 
 Classification Q1
 ================================================================================
