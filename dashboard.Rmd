@@ -226,8 +226,6 @@ Link to the data: https://drive.google.com/file/d/1q_xLr2tQO5hS1T6jn4X51ITHBVEQ3
 | `utilization` | Relative hospital utilization | Above median or Below median admissions rate |
 | `fold_id` | Spatial cross-validation fold | State-based assignment to folds 1–5 |
 
-Table of the variables
-
 Exploratory data analysis
 ================================================================================
 
@@ -579,10 +577,10 @@ title("10-fold CV error by tree size", line = 5)
 ### Random forest
 
 ```{r fig.width=9, fig.height=5}
-q1_rf = fit_rf(q1_formula, q1_data)
-importance(q1_rf)
 varImpPlot(q1_rf, type = 1)
 ```
+
+### Random forest settings
 
 ```{r}
 # RF metrics
@@ -758,8 +756,12 @@ Column {data-width=600 .tabset}
 ### Coefficients
 
 ```{r}
+# coefficient table
 q2_model = lm(q2_formula, data = q2_data)
-summary(q2_model)
+kbl(summary(q2_model)$coefficients, digits = 3,
+    caption = paste0("Multiple linear regression for hospital admissions per 1,000 (R-squared = ",
+                     round(summary(q2_model)$r.squared, 3), ")")) %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"), full_width = TRUE)
 ```
 
 ### CV performance
@@ -930,8 +932,11 @@ Column {data-width=600 .tabset}
 ### Coefficients
 
 ```{r}
-q3_model$lambda.min
-coef(q3_model, s = "lambda.min")
+# coefficient table
+kbl(signif(as.matrix(coef(q3_model, s = "lambda.min")), 3), col.names = "Coefficient",
+    caption = paste0("Ridge regression coefficients at the CV-selected lambda (",
+                     signif(q3_model$lambda.min, 3), ")")) %>%
+  kable_styling(bootstrap_options = c("striped", "condensed"), full_width = TRUE)
 ```
 
 ### Regularization parameter selection
